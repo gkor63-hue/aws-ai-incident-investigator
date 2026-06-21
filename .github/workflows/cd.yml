@@ -1,0 +1,128 @@
+# .github/workflows/cd.yml
+# ─────────────────────────────────────────────────────────
+# Continuous Deployment — pushes to main only.
+#
+# Flow:
+#   1. Log in to AWS via OIDC (no stored Access Key)
+#   2. Build and push Lambda container image to ECR
+#   3. Deploy updated image to Lambda via CDK or direct update
+#   4. Run a smoke test (dry-run invocation)
+#
+# Required GitHub Secrets:
+#   AWS_ACCOUNT_ID      — 12-digit AWS account number
+#   AWS_REGION          — e.g. ap-southeast-2
+#   AWS_ROLE_ARN        — IAM Role ARN for GitHub Actions OIDC
+#                         e.g. arn:aws:iam::123456789:role/github-actions-role
+#
+# AWS OIDC setup (one-time):
+#   See README.md Section 4 — Creating the GitHub Actions IAM Role
+# ─────────────────────────────────────────────────────────
+
+name: CD
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:    # Allow manual trigger from GitHub Actions tab
+
+permissions:
+  id-token: write   # Required for OIDC — lets GitHub request a JWT from AWS
+  contents: read
+
+jobs:
+  deploy:
+    name: Build & Deploy to AWS Lambda
+    runs-on: ubuntu-latest
+    environment: production    # Requires manual approval in GitHub Environments
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # ── AWS Login via OIDC ──────────────────────────────
+      # No Access Key stored anywhere. AWS trusts GitHub's
+      # JWT token because of the OIDC federation we configured.
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region:     ${{ secrets.AWS_REGION }}
+          role-session-name: github-actions-deploy-${{ github.run_id }}
+
+      # ── ECR Login ───────────────────────────────────────
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # ── Build and Push Lambda Image to ECR ──────────────
+      - name: Build and Push Docker Image
+        env:
+          ECR_REGISTRY:   ${{ steps.ecr-login.outputs.registry }}
+          ECR_REPOSITORY: aws-incident-investigator
+          IMAGE_TAG:      ${{ github.sha }}
+        run: |
+          IMAGE_URI=$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          LATEST_URI=$ECR_REGISTRY/$ECR_REPOSITORY:latest
+
+          docker build -t $IMAGE_URI -t $LATEST_URI .
+          docker push $IMAGE_URI
+          docker push $LATEST_URI
+
+          echo "IMAGE_URI=$IMAGE_URI" >> $GITHUB_ENV
+          echo "Built and pushed: $IMAGE_URI"
+
+      # ── Deploy: Update Lambda Image ─────────────────────
+      # Directly update the Lambda function's container image.
+      # This is faster than a full CDK deploy when only the
+      # application code has changed (no infrastructure changes).
+      - name: Update Lambda Function Image
+        run: |
+          aws lambda update-function-code \
+            --function-name aws-incident-investigator \
+            --image-uri ${{ env.IMAGE_URI }} \
+            --region ${{ secrets.AWS_REGION }}
+
+          # Wait for the update to complete
+          aws lambda wait function-updated \
+            --function-name aws-incident-investigator \
+            --region ${{ secrets.AWS_REGION }}
+
+          echo "Lambda updated to image: ${{ env.IMAGE_URI }}"
+
+      # ── Smoke Test — dry-run invocation ────────────────
+      # Invokes the Lambda with a test event that does NOT
+      # trigger a real investigation (no SNS records, just a ping).
+      - name: Smoke Test Lambda
+        run: |
+          RESULT=$(aws lambda invoke \
+            --function-name aws-incident-investigator \
+            --region ${{ secrets.AWS_REGION }} \
+            --payload '{"source": "github-actions-smoke-test"}' \
+            --cli-binary-format raw-in-base64-out \
+            /tmp/smoke-test-response.json \
+            --query 'StatusCode' \
+            --output text)
+
+          echo "Lambda invocation status code: $RESULT"
+          echo "Response:"
+          cat /tmp/smoke-test-response.json
+
+          # A 200 status code means Lambda executed (even if our app returned an error,
+          # that is expected with a test payload — the platform itself is healthy)
+          if [ "$RESULT" != "200" ]; then
+            echo "Smoke test FAILED — Lambda did not return 200"
+            exit 1
+          fi
+          echo "Smoke test passed."
+
+      # ── Infrastructure changes (run only when infra/ changes) ──
+      # Uses CDK to deploy any infrastructure changes separately
+      # from code deployments. Only triggers when infra/ files change.
+      - name: Deploy CDK Stack (if infra changed)
+        if: contains(github.event.commits[0].modified, 'infra/')
+        working-directory: infra
+        run: |
+          pip install -r ../requirements-dev.txt
+          npx cdk deploy AwsIncidentInvestigatorStack \
+            --require-approval never \
+            --context account=${{ secrets.AWS_ACCOUNT_ID }} \
+            --context region=${{ secrets.AWS_REGION }}

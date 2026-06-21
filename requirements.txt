@@ -1,0 +1,7 @@
+# Runtime dependencies — installed in the Lambda container image
+boto3==1.35.0              # AWS SDK — CloudWatch, Bedrock, Health, X-Ray, EC2, ECS, RDS
+botocore==1.35.0           # Core dependency of boto3
+pydantic==2.10.3           # Data validation and settings management
+pydantic-settings==2.7.0   # Load settings from environment variables
+httpx==0.28.1              # HTTP client for ServiceNow API calls
+aws-lambda-powertools==3.3.0  # Structured logging, tracing, and metrics for Lambda

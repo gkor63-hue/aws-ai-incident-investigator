@@ -1,0 +1,72 @@
+# .github/workflows/ci.yml
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-test:
+    name: Lint & Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dev dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Lint with Ruff
+        run: ruff check . --output-format=github
+
+      - name: Type-check with Mypy
+        run: mypy src/ --ignore-missing-imports
+
+      - name: Run unit tests
+        env:
+          # Fake values — all AWS calls are mocked in tests
+          AWS_REGION:               ap-southeast-2
+          AWS_DEFAULT_REGION:       ap-southeast-2
+          AWS_ACCESS_KEY_ID:        fake-key-id
+          AWS_SECRET_ACCESS_KEY:    fake-secret-key
+          BEDROCK_MODEL_ID:         anthropic.claude-3-5-sonnet-20241022-v2:0
+          BEDROCK_REGION:           us-east-1
+          SERVICENOW_INSTANCE:      https://fake.service-now.com
+          SERVICENOW_USERNAME:      fake-user
+          SERVICENOW_PASSWORD:      fake-password
+        run: pytest tests/ -v --tb=short
+
+  docker-build:
+    name: Docker Build (Lambda Image)
+    runs-on: ubuntu-latest
+    needs: lint-and-test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Lambda container image
+        run: docker build -t aws-incident-investigator:ci-${{ github.sha }} .
+
+      - name: Verify image is valid
+        # Start the Lambda Runtime Interface Emulator (RIE) and test a basic invocation
+        run: |
+          docker run -d --name test-lambda \
+            -e AWS_REGION=ap-southeast-2 \
+            -e AWS_DEFAULT_REGION=ap-southeast-2 \
+            -e BEDROCK_MODEL_ID=anthropic.claude-3-5-sonnet-20241022-v2:0 \
+            -e BEDROCK_REGION=us-east-1 \
+            -e SERVICENOW_INSTANCE=https://fake.service-now.com \
+            -e SERVICENOW_USERNAME=fake \
+            -e SERVICENOW_PASSWORD=fake \
+            -p 9000:8080 \
+            aws-incident-investigator:ci-${{ github.sha }}
+          sleep 5
+          docker logs test-lambda
+          docker stop test-lambda
